@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Notebook2Anki",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Export Gemini Notebook quizzes and flashcards to Anki via AnkiConnect, APKG, or CSV",
   "permissions": [
     "activeTab",
@@ -12,6 +12,7 @@
     "https://notebooklm.google.com/*",
     "https://notebook.google.com/*",
     "https://*.usercontent.goog/*",
+    "https://*.scf.usercontent.goog/*",
     "https://*.googleusercontent.com/*",
     "http://127.0.0.1:8765/*"
   ],
@@ -31,8 +32,18 @@
     {
       "matches": [
         "https://notebooklm.google.com/*",
+        "https://notebook.google.com/*"
+      ],
+      "js": ["src/lib/extractor.js", "src/content/network-interceptor.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://notebooklm.google.com/*",
         "https://notebook.google.com/*",
         "https://*.usercontent.goog/*",
+        "https://*.scf.usercontent.goog/*",
         "https://*.googleusercontent.com/*"
       ],
       "js": ["src/lib/extractor.js", "src/content/content.js"],

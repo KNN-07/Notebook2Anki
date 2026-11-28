@@ -11,12 +11,21 @@
   const SEND_ACTION = "sendToAnki";
   const ANCHOR_SELECTORS = [
     'button[aria-label="Download"]',
+    'button[aria-label="下载"]',
     'button[aria-label="Copy"]',
-    'button[aria-label="Good content rating"]'
+    'button[aria-label="复制"]',
+    'button[aria-label="Good content rating"]',
+    'button[aria-label="分享"]',
+    'button[aria-label="Share"]'
   ];
 
+  const extractor = globalThis.NotebookLM2AnkiExtractor;
+  const frameRoutes = new WeakMap();
   let activeMiner = null;
-  let activeMinerCount = -1;
+  let pathname = location.pathname;
+  let changedRoute = false;
+  let captured = null;
+  let refreshTopMiner;
   let activeRequestId = null;
   let exportTimeout = null;
   let resetTimeout = null;
@@ -28,34 +37,57 @@
   initializeMiner();
 
   function initializeMiner() {
+    let lastStudyData = "";
+    let scheduled = false;
+    let probeId;
     const announce = () => {
       const data = extractPageData();
-      if (!data) return false;
+      if (!hasContent(data)) return false;
+      const isTop = window === window.top;
+      if (isTop) {
+        const studyData = JSON.stringify([data.quizzes, data.flashcards]);
+        if (studyData === lastStudyData) return false;
+        lastStudyData = studyData;
+      }
 
       window.top.postMessage({
         channel: CHANNEL,
         action: "miner-ready",
+        pathname: isTop ? location.pathname : "",
+        probeId,
         count: data.quizzes.length + data.flashcards.length
       }, "*");
       return true;
     };
-
-    if (!announce()) {
-      const observer = new MutationObserver(() => {
+    const schedule = () => {
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
         if (announce()) observer.disconnect();
       });
-      observer.observe(document.documentElement, { childList: true, subtree: true });
-    }
+    };
+    const observer = new MutationObserver(schedule);
+    const watch = () => {
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["data-app-data"]
+      });
+      schedule();
+    };
+    if (window === window.top) refreshTopMiner = watch;
+    if (!announce()) watch();
 
     window.addEventListener("message", event => {
-      if (
-        event.source !== window.top ||
-        event.data?.channel !== CHANNEL ||
-        event.data.action !== "export-request"
-      ) {
-        return;
+      if (event.source !== window.top || event.data?.channel !== CHANNEL) return;
+      if (event.data.action === "miner-probe") {
+        probeId = event.data.probeId;
+        if (!announce()) watch();
+      } else if (event.data.action === "export-request") {
+        exportFromFrame(event.data);
       }
-      exportFromFrame(event.data);
     });
   }
 
@@ -68,6 +100,10 @@
       return;
     }
 
+    await exportStudyData(data, request);
+  }
+
+  async function exportStudyData(data, request) {
     try {
       const response = await chrome.runtime.sendMessage({
         target: MESSAGE_TARGET,
@@ -100,13 +136,35 @@
     window.addEventListener("message", event => {
       if (event.data?.channel !== CHANNEL) return;
 
-      if (event.data.action === "miner-ready") {
-        const count = Number(event.data.count) || 0;
-        if (!activeMiner || count > activeMinerCount) {
-          activeMiner = event.source;
-          activeMinerCount = count;
+      syncRoute();
+
+      if (event.data.action === "rpc-captured") {
+        const candidate = event.data.capture;
+        if (event.source === window && event.origin === location.origin &&
+            hasContent(candidate?.data) && matchesCurrentRoute(candidate)) {
+          captured = candidate;
+          if (!activeRequestId) updateButton("ready");
         }
-        updateButton("ready");
+        return;
+      }
+
+      if (event.data.action === "miner-ready") {
+        const source = event.source;
+        if (!source || source.closed) return;
+        rememberFrames();
+        const frame = frameRoutes.get(source);
+        const framePath = source === window ? event.data.pathname : frame?.pathname;
+        if (framePath ? framePath !== pathname : changedRoute) return;
+        if (frame?.probeId && frame.probeId !== event.data.probeId) {
+          probeFrame(source, frame.probeId);
+          return;
+        }
+
+        const count = Number(event.data.count) || 0;
+        if (!activeMiner || activeMiner.source.closed || activeMiner.source === source || count > activeMiner.count) {
+          activeMiner = { source, count };
+        }
+        if (!activeRequestId) updateButton("ready");
         return;
       }
 
@@ -135,13 +193,69 @@
       insertionScheduled = true;
       requestAnimationFrame(() => {
         insertionScheduled = false;
+        syncRoute();
+        rememberFrames();
+        if (activeMiner?.source.closed) {
+          activeMiner = null;
+          if (!activeRequestId) updateButton(captured ? "ready" : "preparing");
+        }
         insertButton();
       });
     };
 
+    rememberFrames();
+    requestCapture();
+    window.addEventListener("popstate", syncRoute);
+    document.addEventListener("load", refreshLoadedFrame, true);
     scheduleInsertion();
     const observer = new MutationObserver(scheduleInsertion);
     observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  function requestCapture() {
+    window.postMessage({ channel: CHANNEL, action: "rpc-capture-request" }, location.origin);
+  }
+
+  function rememberFrames() {
+    // A frame that survived a route change can still announce the previous artifact.
+    for (const frame of document.querySelectorAll("iframe")) {
+      const source = frame.contentWindow;
+      if (source && !frameRoutes.has(source)) frameRoutes.set(source, { pathname, src: frame.src });
+    }
+  }
+
+  function refreshLoadedFrame(event) {
+    const frame = event.target;
+    if (frame.tagName !== "IFRAME") return;
+    syncRoute();
+    const source = frame.contentWindow;
+    const scope = frameRoutes.get(source);
+    if (!scope || scope.pathname === pathname || scope.src === frame.src) return;
+
+    // An iframe keeps its WindowProxy when src changes. Verify the newly loaded document.
+    const probeId = createRequestId();
+    frameRoutes.set(source, { pathname, src: frame.src, probeId });
+    probeFrame(source, probeId);
+  }
+
+  function probeFrame(source, probeId) {
+    source.postMessage({ channel: CHANNEL, action: "miner-probe", probeId }, "*");
+  }
+
+  function matchesCurrentRoute(capture) {
+    return extractor.matchesNotebookRoute(capture, extractor.getNotebookRoute(location.pathname));
+  }
+
+  function syncRoute() {
+    if (pathname === location.pathname) return;
+    pathname = location.pathname;
+    changedRoute = true;
+    activeMiner = null;
+    captured = null;
+    finishRequest();
+    updateButton("preparing");
+    requestCapture();
+    refreshTopMiner?.();
   }
 
   function insertButton() {
@@ -182,20 +296,20 @@
   function startExport(event) {
     event.preventDefault();
     event.stopPropagation();
-    if (!activeMiner || activeRequestId) return;
+    syncRoute();
+    if (activeRequestId) return;
+    const miner = activeMiner?.source;
+    const data = matchesCurrentRoute(captured) ? captured.data : null;
+    if ((!miner || miner.closed) && !data) {
+      updateButton("preparing");
+      return;
+    }
 
     const requestId = createRequestId();
+    const deckName = extractor.sanitizeDeckName(data?.title || getNotebookTitle());
+    const request = { requestId, deckName };
     activeRequestId = requestId;
     updateButton("loading");
-
-    const extractor = globalThis.NotebookLM2AnkiExtractor;
-    const deckName = extractor?.sanitizeDeckName?.(getNotebookTitle()) || "NotebookLM Export";
-    activeMiner.postMessage({
-      channel: CHANNEL,
-      action: "export-request",
-      requestId,
-      deckName
-    }, "*");
 
     exportTimeout = setTimeout(() => {
       if (activeRequestId !== requestId) return;
@@ -203,6 +317,12 @@
       updateButton("error");
       showToast("Export timed out. Reopen the notebook and try again.", "error");
     }, 12000);
+
+    if (miner && !miner.closed) {
+      miner.postMessage({ channel: CHANNEL, action: "export-request", ...request }, "*");
+    } else {
+      exportStudyData(data, request);
+    }
   }
 
   function updateButton(state, count = 0) {
@@ -346,7 +466,12 @@
   function getNotebookTitle() {
     const data = extractPageData();
     if (data?.title && data.title !== "Unknown Notebook") return data.title;
-    return document.title.replace(/\s*(?:-|–|\|)\s*NotebookLM\s*$/i, "").trim();
+    const fromDom = globalThis.NotebookLM2AnkiExtractor?.getNotebookTitle?.(document);
+    if (fromDom && fromDom !== "Unknown Notebook") return fromDom;
+    return document.title
+      .replace(/^Gemini Notebook\s*(?:-|–|\|)\s*/i, "")
+      .replace(/\s*(?:-|–|\|)\s*(?:NotebookLM|Gemini Notebook)\s*$/i, "")
+      .trim();
   }
 
   function hasContent(data) {

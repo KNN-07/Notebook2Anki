@@ -156,18 +156,37 @@ async function scanActiveTab() {
       return;
     }
 
-    await chrome.scripting.executeScript({
-      target: { tabId: tab.id, allFrames: true },
-      files: ["src/lib/extractor.js"]
-    });
-    const frameResults = await chrome.scripting.executeScript({
-      target: { tabId: tab.id, allFrames: true },
-      func: () => globalThis.NotebookLM2AnkiExtractor?.extractFromPage?.() || null
-    });
+    let frameResults = [];
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        files: ["src/lib/extractor.js"]
+      });
+      frameResults = await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: () => globalThis.NotebookLM2AnkiExtractor?.extractFromPage() || null
+      });
+    } catch {
+      console.debug("[Notebook2Anki] Frame scan unavailable");
+    }
 
     extractedData = mergeFrameData(frameResults.map(result => result.result).filter(Boolean));
+    let source = "frames";
+    if (!hasContent(extractedData)) {
+      const target = { tabId: tab.id };
+      const lookup = { target, world: "MAIN", func: fetchGeminiNotebookPayloadsInPage };
+      let [{ result }] = await chrome.scripting.executeScript(lookup);
+      if (result?.source === "missing-extractor") {
+        await chrome.scripting.executeScript({ target, world: "MAIN", files: ["src/lib/extractor.js"] });
+        [{ result }] = await chrome.scripting.executeScript(lookup);
+      }
+      source = result?.source ?? "unavailable";
+      extractedData = mergeFrameData(result?.items ?? []);
+    }
+
     if (!hasContent(extractedData)) {
       extractedData = null;
+      console.debug("[Notebook2Anki] No study content", { frames: frameResults.length, source });
       showEmptyState(
         "No study content found",
         "Generate a quiz or flashcards in this notebook, then scan again."
@@ -419,4 +438,111 @@ function formatError(error) {
     return "Anki is unavailable. Open Anki with AnkiConnect, then try again.";
   }
   return message.replace(/[.!]+$/, "");
+}
+
+/**
+ * Runs in MAIN world and returns only normalized study items and a status.
+ */
+async function fetchGeminiNotebookPayloadsInPage() {
+  const extractor = globalThis.NotebookLM2AnkiExtractor;
+  if (!extractor?.readBatchExecutePayloads) return { source: "missing-extractor", items: [] };
+
+  const pathname = location.pathname;
+  const route = extractor.getNotebookRoute(pathname);
+  if (!route) return { source: "unsupported-route", items: [] };
+
+  const captureStore = window.__N2A_CAPTURED__;
+  const capture = captureStore?.getCurrentCapture?.();
+  if (capture) return { source: "capture", items: [capture.data] };
+
+  let at = window.WIZ_global_data?.SNlM0e;
+  if (!at) {
+    for (const script of document.scripts) {
+      const match = script.textContent?.match(/"SNlM0e"\s*:\s*"([^"]+)"/);
+      if (match) {
+        at = match[1];
+        break;
+      }
+    }
+  }
+  if (!at) return { source: "session-unavailable", items: [] };
+
+  const origin = location.origin;
+  const sourcePath = "/notebook/" + route.notebookId;
+  const title = extractor.getNotebookTitle(document);
+  const bl = window.WIZ_global_data?.cfb2h;
+  const fSid = window.WIZ_global_data?.FdrFJe;
+  const request = captureStore?.fetch || window.fetch.bind(window);
+  const controller = new AbortController();
+  const items = [];
+
+  const callRpc = async (rpcId, params) => {
+    const qs = new URLSearchParams({ rpcids: rpcId, "source-path": sourcePath, rt: "c" });
+    if (bl) qs.set("bl", bl);
+    if (fSid) qs.set("f.sid", fSid);
+
+    const fReq = JSON.stringify([[[rpcId, JSON.stringify(params), null, "generic"]]]);
+    const body = new URLSearchParams({ "f.req": fReq, at });
+    const res = await request(origin + "/_/LabsTailwindUi/data/batchexecute?" + qs, {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"
+      },
+      body: body.toString(),
+      signal: controller.signal
+    });
+    return res.ok ? res.text() : "";
+  };
+
+  const fetchArtifact = async (artifactId, index) => {
+    const raw = await callRpc("v9rmvd", [artifactId]);
+    if (!controller.signal.aborted && location.pathname === pathname) {
+      items[index] = extractor.extractFromBatchExecute(raw, title, "v9rmvd");
+    }
+  };
+
+  const fetchArtifacts = async () => {
+    if (route.artifactId) {
+      await fetchArtifact(route.artifactId, 0);
+      return;
+    }
+
+    const raw = await callRpc("gArtLc", [
+      [2], route.notebookId, 'NOT artifact.status = "ARTIFACT_STATUS_SUGGESTED"'
+    ]);
+    if (controller.signal.aborted || location.pathname !== pathname) return;
+    const list = extractor.readBatchExecutePayloads(raw, "gArtLc").next().value;
+    const rows = Array.isArray(list?.[0]?.[0]) ? list[0] : list;
+    if (!Array.isArray(rows)) return;
+
+    const usable = rows.filter(row => typeof row?.[0] === "string" && row[2] === 4 && row[4] === 3);
+    const activeTitle = document.querySelector(
+      'input[aria-label="制品标题"], input[aria-label*="artifact title" i]'
+    )?.value?.trim();
+    const matched = activeTitle ? usable.filter(row => String(row[1] || "").trim() === activeTitle) : [];
+    const targets = (matched.length ? matched : usable).slice(0, 5);
+
+    await Promise.allSettled(targets.map((row, index) => fetchArtifact(row[0], index)));
+  };
+
+  let timer;
+  const deadline = new Promise(resolve => {
+    timer = setTimeout(() => {
+      resolve("timeout");
+      controller.abort();
+    }, 5000);
+  });
+
+  try {
+    const source = await Promise.race([
+      fetchArtifacts().then(() => "direct", () => "request-failed"),
+      deadline
+    ]);
+    return location.pathname === pathname
+      ? { source, items: items.filter(Boolean) }
+      : { source: "route-changed", items: [] };
+  } finally {
+    clearTimeout(timer);
+  }
 }
